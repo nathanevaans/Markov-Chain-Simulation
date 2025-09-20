@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Markov Chain Simulator — Fixed Stationary</title>
+    <style>
+        /* (Styles are identical to the last version you liked) */
+        body { margin:0; padding:0; font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: linear-gradient(135deg,#667eea 0%,#764ba2 100%); color:white; display:flex; height:100vh; overflow:hidden; }
+        .container { flex:3; display:flex; flex-direction:column; min-width:0; }
+        .sidebar { flex:1; background:rgba(0,0,0,0.8); border-left:1px solid rgba(255,255,255,0.08); padding:16px; box-sizing:border-box; overflow-y:auto; min-width:280px; }
+        .toolbar { background:rgba(0,0,0,0.28); padding:12px; display:flex; gap:8px; align-items:center; border-bottom:1px solid rgba(255,255,255,0.08); }
+        .tool-btn { padding:8px 14px; background:rgba(255,255,255,0.16); border:none; border-radius:18px; color:white; cursor:pointer; transition:all .18s ease; font-size:14px; }
+        .tool-btn:hover { transform:translateY(-2px); } .tool-btn.active{ background:rgba(255,255,255,0.28); }
+        .controls{ display:flex; gap:10px; align-items:center; margin-left:auto; }
+        .canvas-container { flex:1; position:relative; } svg#canvas{ width:100%; height:100%; background:rgba(0,0,0,0.08); display:block; }
+        .node{ fill:#4CAF50; stroke:#2E7D32; stroke-width:3; cursor:move; filter: drop-shadow(0 6px 18px rgba(0,0,0,0.45)); }
+        .node.has-particles{ fill:#FF6B6B; stroke:#E53E3E; }
+        .node-label{ fill:white; font-size:14px; font-weight:600; text-anchor:middle; dominant-baseline:central; pointer-events:none; }
+        .edge{ stroke:#FFD700; stroke-width:2; fill:none; marker-end:url(#arrowhead); }
+        .edge-label{ fill:white; font-size:12px; text-anchor:middle; cursor:pointer; }
+        .particle{ r:6; fill:#FF4081; stroke:#C2185B; stroke-width:2; }
+        .temp-edge{ stroke:#FFD700; stroke-width:2; stroke-dasharray:5 5; fill:none; pointer-events:none; }
+        .panel{ margin-bottom:18px; } .panel h3{ margin:6px 0 8px 0; color:#FFD700; font-size:16px; }
+        canvas#heatmap{ background:rgba(255,255,255,0.03); display:block; border-radius:4px; width:100%; height:auto; }
+        svg#distributionChart{ background:rgba(255,255,255,0.02); border-radius:4px; display:block; width:100%; }
+        .probability-input{ position:absolute; background:rgba(0,0,0,0.9); padding:8px; border-radius:6px; border:1px solid #FFD700; display:none; }
+        .probability-input input{ width:80px; padding:6px; border-radius:4px; border:1px solid #444; background:#111; color:#fff; }
+        .probability-input button{ margin-left:6px; padding:6px 8px; border-radius:4px; border:none; cursor:pointer; }
+        .legend{ font-size:12px; color:#ccc; margin-top:8px; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="toolbar">
+        <button class="tool-btn active" data-tool="select">Select</button>
+        <button class="tool-btn" data-tool="node">Add Node</button>
+        <button class="tool-btn" data-tool="edge">Add Edge</button>
+        <button class="tool-btn" data-tool="particle">Place Particle</button>
+
+        <div class="controls">
+            <button class="tool-btn" onclick="optimizeLayout()">Optimize Layout</button>
+            <button class="tool-btn" onclick="clearAll()">Clear All</button>
+            <button class="tool-btn" onclick="toggleSimulation()">Start Simulation</button>
+            <div style="display:flex;align-items:center;gap:6px;padding-left:8px">
+                <span style="font-size:13px">Speed</span>
+                <input id="speedSlider" type="range" min="100" max="2000" value="1000" style="width:110px">
+            </div>
+            <button class="tool-btn" onclick="stepSimulation()">Step</button>
+        </div>
+    </div>
+
+    <div class="canvas-container">
+        <svg id="canvas" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+                <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+                    <polygon points="0 0, 10 3.5, 0 7" fill="#FFD700" />
+                </marker>
+            </defs>
+
+            <g id="edges"></g>
+            <g id="nodes"></g>
+            <g id="particles"></g>
+            <line id="tempEdge" class="temp-edge" style="display:none;"></line>
+        </svg>
+    </div>
+</div>
+
+<div class="sidebar">
+    <div class="panel">
+        <h3>Transition Matrix (Heatmap)</h3>
+        <canvas id="heatmap" width="240" height="240"></canvas>
+        <div class="legend">Cell intensity ∝ transition probability</div>
+    </div>
+
+    <div class="panel">
+        <h3>Distribution Comparison</h3>
+        <svg id="distributionChart" width="240" height="140"></svg>
+        <div class="legend">Blue = stationary, Pink = empirical</div>
+    </div>
+
+    <div class="panel">
+        <h3>Notes</h3>
+        <div style="font-size:13px;color:#ccc">
+            - Click edge labels to set raw probability; outgoing edges from a node are auto-normalised.<br>
+            - Sink nodes (no outgoing edges) are treated as absorbing (self-loop) when computing π.<br>
+            - For reducible/periodic chains consider teleportation (damping) or Cesàro averaging.
+        </div>
+    </div>
+</div>
+
+<div class="probability-input" id="probInput">
+    <input id="probValue" type="number" min="0" max="1" step="0.01" />
+    <button onclick="setProbability()">Set</button>
+    <button onclick="cancelProbability()">Cancel</button>
+</div>
+
+<script>
+    /* === state and DOM refs (same as before) === */
+    let currentTool = 'select';
+    let nodes = [], edges = [], particles = [];
+    let nodeCounter = 0, isSimulating = false, simulationInterval = null;
+    let draggedNode = null, editingEdge = null, tempEdgeStart = null;
+
+    const svg = document.getElementById('canvas');
+    const nodesGroup = document.getElementById('nodes');
+    const edgesGroup = document.getElementById('edges');
+    const particlesGroup = document.getElementById('particles');
+    const tempEdge = document.getElementById('tempEdge');
+    const probInput = document.getElementById('probInput');
+    const speedSlider = document.getElementById('speedSlider');
+
+    const heatmapCanvas = document.getElementById('heatmap');
+    const heatmapCtx = heatmapCanvas.getContext('2d');
+    const distSVG = document.getElementById('distributionChart');
+
+    /* tool selection */
+    document.querySelectorAll('.tool-btn[data-tool]').forEach(btn => {
+        btn.addEventListener('click', e => {
+            document.querySelectorAll('.tool-btn').forEach(b => b.classList.remove('active'));
+            e.currentTarget.classList.add('active');
+            currentTool = e.currentTarget.dataset.tool;
+            svg.style.cursor = (currentTool === 'node' || currentTool === 'edge') ? 'crosshair' : (currentTool === 'particle' ? 'pointer' : 'default');
+        });
+    });
+
+    /* canvas events */
+    svg.addEventListener('click', handleCanvasClick);
+    svg.addEventListener('mousedown', handleMouseDown);
+    svg.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    function getCanvasCoords(evt){ const rect = svg.getBoundingClientRect(); return { x: evt.clientX - rect.left, y: evt.clientY - rect.top }; }
+
+    function handleCanvasClick(e){
+        const {x,y} = getCanvasCoords(e);
+        if(currentTool === 'node'){ createNode(x,y); updateAnalytics(); }
+        else if(currentTool === 'particle'){ const node = findNodeAt(x,y); if(node){ addParticle(node); updateAnalytics(); } }
+    }
+    function handleMouseDown(e){ const {x,y} = getCanvasCoords(e);
+        if(currentTool === 'select'){ draggedNode = findNodeAt(x,y); }
+        else if(currentTool === 'edge'){ const node = findNodeAt(x,y); if(node){ tempEdgeStart = node; tempEdge.style.display='block'; tempEdge.setAttribute('x1',node.x); tempEdge.setAttribute('y1',node.y); tempEdge.setAttribute('x2',x); tempEdge.setAttribute('y2',y); } }
+    }
+    function handleMouseMove(e){ const {x,y} = getCanvasCoords(e);
+        if(draggedNode && currentTool==='select'){ draggedNode.x = x; draggedNode.y = y; updateNodePosition(draggedNode); updateEdges(); updateAnalytics(); }
+        else if(tempEdgeStart && currentTool === 'edge'){ tempEdge.setAttribute('x2', x); tempEdge.setAttribute('y2', y); }
+    }
+    function handleMouseUp(e){ const {x,y} = getCanvasCoords(e);
+        if(tempEdgeStart && currentTool === 'edge'){ const endNode = findNodeAt(x,y); if(endNode && endNode !== tempEdgeStart){ createEdge(tempEdgeStart, endNode); updateAnalytics(); } tempEdge.style.display='none'; tempEdgeStart = null; } draggedNode = null;
+    }
+
+    /* create nodes/edges/particles (same UI behavior) */
+    function createNode(x,y){
+        const id = nodeCounter++;
+        const node = { id, x, y, label: `N${id}`, particles: 0 };
+        nodes.push(node);
+        const c = document.createElementNS('http://www.w3.org/2000/svg','circle');
+        c.setAttribute('cx', x); c.setAttribute('cy', y); c.setAttribute('r', 25);
+        c.classList.add('node'); c.dataset.nodeId = id;
+        const t = document.createElementNS('http://www.w3.org/2000/svg','text');
+        t.setAttribute('x', x); t.setAttribute('y', y); t.classList.add('node-label');
+        t.textContent = node.label; t.dataset.nodeId = id;
+        nodesGroup.appendChild(c); nodesGroup.appendChild(t);
+        node.element = c; node.labelElement = t;
+    }
+
+    function createEdge(fromNode, toNode){
+        if(edges.find(e => e.from === fromNode && e.to === toNode)) return;
+        const edge = { from: fromNode, to: toNode, probability: 0.5, id: `edge_${fromNode.id}_${toNode.id}` };
+        edges.push(edge);
+        const line = document.createElementNS('http://www.w3.org/2000/svg','line');
+        line.classList.add('edge'); line.dataset.edgeId = edge.id;
+        const text = document.createElementNS('http://www.w3.org/2000/svg','text');
+        text.classList.add('edge-label'); text.textContent = edge.probability.toFixed(2);
+        text.dataset.edgeId = edge.id;
+        text.addEventListener('click', e => { e.stopPropagation(); editEdgeProbability(edge, e); });
+        edgesGroup.appendChild(line); edgesGroup.appendChild(text);
+        edge.element = line; edge.labelElement = text;
+        updateEdgePosition(edge);
+        normalizeEdgeProbabilities(fromNode);
+    }
+
+    function updateEdges(){ edges.forEach(updateEdgePosition); }
+    function updateEdgePosition(edge){
+        const dx = edge.to.x - edge.from.x; const dy = edge.to.y - edge.from.y;
+        const len = Math.sqrt(dx*dx + dy*dy) || 1;
+        const startX = edge.from.x + (dx/len)*25, startY = edge.from.y + (dy/len)*25;
+        const endX = edge.to.x - (dx/len)*25, endY = edge.to.y - (dy/len)*25;
+        edge.element.setAttribute('x1', startX); edge.element.setAttribute('y1', startY);
+        edge.element.setAttribute('x2', endX); edge.element.setAttribute('y2', endY);
+        const midX = (startX+endX)/2, midY = (startY+endY)/2;
+        edge.labelElement.setAttribute('x', midX); edge.labelElement.setAttribute('y', midY - 6);
+    }
+    function updateNodePosition(node){ node.element.setAttribute('cx', node.x); node.element.setAttribute('cy', node.y); node.labelElement.setAttribute('x', node.x); node.labelElement.setAttribute('y', node.y); }
+    function findNodeAt(x,y){ return nodes.find(n => Math.sqrt((n.x-x)**2 + (n.y-y)**2) <= 25); }
+    function addParticle(node){
+        const p = { id: particles.length, currentNode: node, x: node.x + (Math.random()-0.5)*20, y: node.y + (Math.random()-0.5)*20 };
+        particles.push(p); node.particles++;
+        const c = document.createElementNS('http://www.w3.org/2000/svg','circle'); c.classList.add('particle'); c.setAttribute('r',6); c.setAttribute('cx', p.x); c.setAttribute('cy', p.y); p.element = c; particlesGroup.appendChild(c);
+        updateNodeAppearance(node);
+    }
+    function updateNodeAppearance(node){ node.particles > 0 ? node.element.classList.add('has-particles') : node.element.classList.remove('has-particles'); }
+    function normalizeEdgeProbabilities(fromNode){
+        const outgoing = edges.filter(e => e.from === fromNode);
+        const total = outgoing.reduce((s,e) => s + e.probability, 0);
+        if(total > 0){ outgoing.forEach(edge => { edge.probability = edge.probability / total; edge.labelElement.textContent = edge.probability.toFixed(2); }); }
+    }
+
+    /* edit edge probability UI */
+    function editEdgeProbability(edge, evt){
+        editingEdge = edge;
+        probInput.style.display = 'block';
+        const left = Math.min(window.innerWidth - 140, evt.pageX + 6);
+        const top = Math.min(window.innerHeight - 60, evt.pageY + 6);
+        probInput.style.left = left + 'px'; probInput.style.top = top + 'px';
+        document.getElementById('probValue').value = edge.probability.toFixed(2);
+        document.getElementById('probValue').focus();
+    }
+    function setProbability(){
+        const val = parseFloat(document.getElementById('probValue').value);
+        if(editingEdge && !Number.isNaN(val) && val >= 0 && val <= 1){
+            editingEdge.probability = val;
+            editingEdge.labelElement.textContent = val.toFixed(2);
+            normalizeEdgeProbabilities(editingEdge.from);
+            updateAnalytics();
+        }
+        cancelProbability();
+    }
+    function cancelProbability(){ probInput.style.display = 'none'; editingEdge = null; }
+
+    /* === simulation controls === */
+    function toggleSimulation(){
+        isSimulating = !isSimulating;
+        const btn = document.querySelector('button[onclick="toggleSimulation()"]');
+        if(isSimulating){ btn.textContent = 'Stop Simulation'; btn.style.background = '#f44336'; simulationInterval = setInterval(()=>{ stepSimulation(); updateAnalytics(); }, parseInt(speedSlider.value)); }
+        else { btn.textContent = 'Start Simulation'; btn.style.background = ''; clearInterval(simulationInterval); }
+    }
+    speedSlider.addEventListener('input', () => {
+        if(isSimulating){ clearInterval(simulationInterval); simulationInterval = setInterval(()=>{ stepSimulation(); updateAnalytics(); }, parseInt(speedSlider.value)); }
+    });
+    function stepSimulation(){
+        particles.forEach(p => {
+            const outs = edges.filter(e => e.from === p.currentNode);
+            if(outs.length === 0) return;
+            const r = Math.random(); let cum = 0;
+            for(const e of outs){ cum += e.probability; if(r <= cum){
+                p.currentNode.particles--; updateNodeAppearance(p.currentNode);
+                p.currentNode = e.to; p.currentNode.particles++; updateNodeAppearance(p.currentNode);
+                const newX = e.to.x + (Math.random()-0.5)*20; const newY = e.to.y + (Math.random()-0.5)*20;
+                p.element.style.transition = 'all 0.45s ease'; p.element.setAttribute('cx', newX); p.element.setAttribute('cy', newY);
+                p.x = newX; p.y = newY; break;
+            }}
+        });
+    }
+
+    /* === CORRECTED TRANSITION MATRIX & STATIONARY COMPUTATION === */
+
+    /* Build an n x n transition matrix P (rows: from-state index, columns: to-state index).
+       - Uses a mapping from node.id -> current nodes[] index so matrix indices are consistent.
+       - If a row sums to 0 (sink), treat it as absorbing: P[i][i] = 1.
+    */
+    function getTransitionMatrix(){
+        const n = nodes.length;
+        if(n === 0) return [];
+        // map node IDs to contiguous indices 0..n-1 (order = nodes array)
+        const idToIndex = {};
+        nodes.forEach((node, idx) => { idToIndex[node.id] = idx; });
+
+        const P = Array.from({length:n}, () => Array(n).fill(0));
+        edges.forEach(e => {
+            const i = idToIndex[e.from.id];
+            const j = idToIndex[e.to.id];
+            if(i !== undefined && j !== undefined){
+                P[i][j] = e.probability;
+            }
+        });
+
+        // ensure each row is stochastic; if a row is zero (no outgoing), set it to self-loop
+        for(let i=0;i<n;i++){
+            const rowSum = P[i].reduce((s,v)=>s+v,0);
+            if(rowSum === 0){
+                P[i][i] = 1;
+            } else if(Math.abs(rowSum - 1) > 1e-12){
+                for(let j=0;j<n;j++) P[i][j] = P[i][j] / rowSum;
+            }
+        }
+        return P;
+    }
+
+    /* Power iteration for stationary distribution (pi = pi * P).
+       - Stops when L1 change < tol or when maxIter reached.
+       - Normalises each step to protect against numerical drift.
+    */
+    function computeStationaryDistribution(P, { tol=1e-12, maxIter=10000 } = {}){
+        const n = P.length;
+        if(n === 0) return [];
+        let pi = Array(n).fill(1/n);
+        for(let iter=0; iter<maxIter; iter++){
+            const next = Array(n).fill(0);
+            // pi is a row vector: next_j = sum_i pi_i * P[i][j]
+            for(let i=0;i<n;i++){
+                const pi_i = pi[i];
+                if(pi_i === 0) continue;
+                const row = P[i];
+                for(let j=0;j<n;j++){
+                    next[j] += pi_i * (row[j] || 0);
+                }
+            }
+            // normalise (should be ~1 if P is stochastic)
+            const s = next.reduce((a,b)=>a+b,0);
+            if(s <= 0){
+                // fallback: uniform
+                for(let k=0;k<n;k++) next[k] = 1/n;
+            } else {
+                for(let k=0;k<n;k++) next[k] = next[k] / s;
+            }
+            // L1 diff
+            const diff = next.reduce((acc,v,idx) => acc + Math.abs(v - pi[idx]), 0);
+            pi = next;
+            if(diff < tol) break;
+        }
+        return pi;
+    }
+
+    /* === heatmap, empirical & bar chart rendering (uses new matrix) === */
+    function renderHeatmap(){
+        const P = getTransitionMatrix();
+        const n = P.length;
+        const canvas = heatmapCanvas;
+        heatmapCtx.clearRect(0,0,canvas.width,canvas.height);
+        if(n === 0){ heatmapCtx.fillStyle = 'rgba(255,255,255,0.02)'; heatmapCtx.fillRect(0,0,canvas.width,canvas.height); return; }
+        const cell = Math.floor(canvas.width / n);
+        for(let i=0;i<n;i++){
+            for(let j=0;j<n;j++){
+                const v = Math.max(0, Math.min(1, P[i][j] || 0));
+                heatmapCtx.fillStyle = `rgba(255,200,0,${Math.max(0.06, v)})`;
+                heatmapCtx.fillRect(j*cell, i*cell, cell-1, cell-1);
+                if(cell > 28){ heatmapCtx.fillStyle = 'rgba(0,0,0,0.9)'; heatmapCtx.font = '12px sans-serif'; heatmapCtx.fillText(v.toFixed(2), j*cell + 6, i*cell + 16); }
+            }
+        }
+    }
+
+    function getEmpiricalDistribution(){
+        const n = nodes.length;
+        if(n === 0) return [];
+        const counts = nodes.map(node => node.particles);
+        const total = counts.reduce((a,b)=>a+b,0) || 1;
+        return counts.map(c => c / total);
+    }
+
+    function renderDistributionComparison(emp, stat){
+        const svgEl = distSVG;
+        const width = svgEl.clientWidth || 240, height = svgEl.clientHeight || 140;
+        const n = Math.max(emp.length, stat.length);
+        svgEl.innerHTML = ''; if(n === 0) return;
+        const padding = 8, plotW = width - 2*padding, plotH = height - 2*padding;
+        const barW = Math.max(8, Math.floor(plotW / (n*1.6)));
+        const gap = Math.floor((plotW - n*barW) / (n+1));
+        for(let i=0;i<n;i++){
+            const empVal = emp[i] || 0, statVal = stat[i] || 0;
+            const x = padding + gap + i*(barW + gap);
+            const statH = statVal * plotH, statY = padding + (plotH - statH);
+            const rectStat = document.createElementNS('http://www.w3.org/2000/svg','rect');
+            rectStat.setAttribute('x', x); rectStat.setAttribute('y', statY); rectStat.setAttribute('width', barW); rectStat.setAttribute('height', statH);
+            rectStat.setAttribute('fill', 'rgba(0,120,255,0.45)'); svgEl.appendChild(rectStat);
+            const empH = empVal * plotH, empY = padding + (plotH - empH);
+            const rectEmp = document.createElementNS('http://www.w3.org/2000/svg','rect');
+            rectEmp.setAttribute('x', x + Math.floor(barW*0.12)); rectEmp.setAttribute('y', empY); rectEmp.setAttribute('width', Math.floor(barW*0.76)); rectEmp.setAttribute('height', empH);
+            rectEmp.setAttribute('fill', 'rgba(255,0,128,0.55)'); svgEl.appendChild(rectEmp);
+            const label = document.createElementNS('http://www.w3.org/2000/svg','text');
+            label.setAttribute('x', x + barW/2); label.setAttribute('y', height - 4); label.setAttribute('text-anchor', 'middle'); label.setAttribute('font-size','11'); label.setAttribute('fill','#ddd');
+            label.textContent = nodes[i] ? nodes[i].label : `N${i}`; svgEl.appendChild(label);
+        }
+    }
+
+    /* top-level analytics update: heatmap, stationary, empirical, bar chart */
+    function updateAnalytics(){
+        renderHeatmap();
+        const P = getTransitionMatrix();
+        const stat = computeStationaryDistribution(P, { tol:1e-12, maxIter:10000 });
+        const emp = getEmpiricalDistribution();
+        renderDistributionComparison(emp, stat);
+    }
+
+    /* layout, clear etc. */
+    function optimizeLayout(){ if(nodes.length < 2) return; const rect = svg.getBoundingClientRect(), cx = rect.width/2, cy = rect.height/2, r = Math.min(cx,cy)*0.6;
+        nodes.forEach((node,i) => { const ang = (2*Math.PI*i)/nodes.length; node.x = cx + r*Math.cos(ang); node.y = cy + r*Math.sin(ang); updateNodePosition(node); });
+        updateEdges(); updateAnalytics();
+    }
+    function clearAll(){ nodes = []; edges = []; particles = []; nodeCounter = 0; nodesGroup.innerHTML=''; edgesGroup.innerHTML=''; particlesGroup.innerHTML=''; updateAnalytics(); if(isSimulating) toggleSimulation(); }
+
+    /* keyboard shortcuts */
+    document.addEventListener('keydown', e => {
+        if(e.key === ' ') { e.preventDefault(); if(particles.length>0){ stepSimulation(); updateAnalytics(); } }
+        if(e.key === 'Enter' && editingEdge) setProbability();
+        if(e.key === 'Escape' && editingEdge) cancelProbability();
+    });
+
+    /* initial analytics for empty graph */
+    updateAnalytics();
+</script>
+</body>
+</html>
